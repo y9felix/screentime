@@ -1,0 +1,5 @@
+screentime
+*.o
+config.h
+ext-idle-notify-v1-client-protocol.h
+ext-idle-notify-v1-protocol.c
