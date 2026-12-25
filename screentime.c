@@ -219,9 +219,12 @@ open_db(const char *path, sqlite3 **out)
 	sqlite3 *db = NULL;
 	char *errmsg = NULL;
 
-	if (mkdir_parents(path) < 0)
+	if (mkdir_parents(path) < 0) {
+		warn("%s", path);
 		return -1;
+	}
 	if (sqlite3_open(path, &db) != SQLITE_OK) {
+		warnx("sqlite: %s", db ? sqlite3_errmsg(db) : "out of memory");
 		if (db)
 			sqlite3_close(db);
 		return -1;
@@ -458,7 +461,7 @@ cleanup_wayland(struct tracker *tr)
 }
 
 static int
-drain_stdin(struct tracker *tr, char *buf, size_t *len)
+drain_stdin(struct tracker *tr, char *buf, size_t *len, int *drop)
 {
 	ssize_t n;
 	char *nl;
@@ -476,13 +479,18 @@ drain_stdin(struct tracker *tr, char *buf, size_t *len)
 	buf[*len] = '\0';
 	while ((nl = strchr(buf, '\n'))) {
 		*nl = '\0';
-		handle_dwl_line(tr, buf);
+		if (*drop)
+			*drop = 0;
+		else
+			handle_dwl_line(tr, buf);
 		line_len = (size_t)(nl - buf) + 1;
 		*len -= line_len;
 		memmove(buf, nl + 1, *len + 1);
 	}
-	if (*len >= MAXLINE - 1)
+	if (*len >= MAXLINE - 1) {
 		*len = 0;
+		*drop = 1;
+	}
 	return 1;
 }
 
@@ -492,30 +500,38 @@ daemon_loop(struct tracker *tr)
 	struct pollfd fds[2];
 	char buf[MAXLINE];
 	size_t len = 0;
+	int drop = 0;
 	int nfds, rc;
 
 	while (!stopping) {
 		nfds = 1;
 		fds[0].fd = STDIN_FILENO;
 		fds[0].events = POLLIN;
+		fds[0].revents = 0;
+		if (tr->wl_fd >= 0 && wl_display_flush(tr->dpy) < 0 && errno != EAGAIN) {
+			warnx("wayland disconnected");
+			tr->wl_fd = -1;
+		}
 		if (tr->wl_fd >= 0) {
 			fds[1].fd = tr->wl_fd;
 			fds[1].events = POLLIN;
+			fds[1].revents = 0;
 			nfds = 2;
-			wl_display_flush(tr->dpy);
 		}
 		rc = poll(fds, (nfds_t)nfds, FLUSHSECS * 1000);
-		if (rc < 0 && errno != EINTR)
+		if (rc < 0 && errno == EINTR)
+			continue;
+		if (rc < 0)
 			break;
 		if (rc == 0) {
 			flush_active(tr);
 			continue;
 		}
 		if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) &&
-		    drain_stdin(tr, buf, &len) <= 0)
+		    drain_stdin(tr, buf, &len, &drop) <= 0)
 			break;
-		if (nfds == 2 && (fds[1].revents & POLLIN) &&
-		    wl_display_dispatch(tr->dpy) < 0) {
+		if (nfds == 2 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) &&
+		    (!(fds[1].revents & POLLIN) || wl_display_dispatch(tr->dpy) < 0)) {
 			warnx("wayland disconnected");
 			tr->wl_fd = -1;
 		}
@@ -533,7 +549,7 @@ run_daemon(const char *dbpath)
 	tr.selmon = -1;
 	tr.wl_fd = -1;
 	if (open_db(dbpath, &tr.db) < 0)
-		err(1, "%s", dbpath);
+		return -1;
 	if (prepare_upsert(tr.db, &tr.upsert) < 0)
 		goto close_db;
 	memset(&sa, 0, sizeof(sa));
@@ -556,7 +572,7 @@ format_duration(char *out, size_t sz, int64_t secs)
 {
 	int64_t mins, hrs;
 
-	if (secs == 0) {
+	if (secs <= 0) {
 		snprintf(out, sz, "0 min");
 		return;
 	}
@@ -576,14 +592,34 @@ format_duration(char *out, size_t sz, int64_t secs)
 		    (long long)hrs, (long long)mins);
 }
 
+static void
+truncate_utf8(char *s, size_t max)
+{
+	size_t len;
+
+	len = strlen(s);
+	if (len <= max)
+		return;
+	while (max > 0 && ((unsigned char)s[max] & 0xc0) == 0x80)
+		max--;
+	s[max] = '\0';
+}
+
 static int
 parse_day(const char *s, struct tm *out)
 {
 	char *end;
 	long y, m, d;
+	size_t i;
 
 	if (strlen(s) != 10 || s[4] != '-' || s[7] != '-')
 		return -1;
+	for (i = 0; i < 10; i++) {
+		if (i == 4 || i == 7)
+			continue;
+		if (s[i] < '0' || s[i] > '9')
+			return -1;
+	}
 	errno = 0;
 	y = strtol(s, &end, 10);
 	if (errno || end != s + 4 || y < 1970 || y > 9999)
@@ -601,6 +637,10 @@ parse_day(const char *s, struct tm *out)
 	out->tm_hour = 12;
 	out->tm_isdst = -1;
 	if (mktime(out) == (time_t)-1)
+		return -1;
+	if (out->tm_year != (int)(y - 1900) ||
+	    out->tm_mon != (int)(m - 1) ||
+	    out->tm_mday != (int)d)
 		return -1;
 	return 0;
 }
@@ -629,7 +669,7 @@ print_bar_row(const char *label, int64_t secs, int64_t max_secs)
 	int j, fill = 0;
 
 	if (max_secs > 0 && secs > 0) {
-		fill = (int)((secs * CHARTWIDTH) / max_secs);
+		fill = (int)(((double)secs / (double)max_secs) * CHARTWIDTH);
 		if (fill == 0)
 			fill = 1;
 	}
@@ -687,8 +727,7 @@ print_titles(sqlite3 *db, const char *start, const char *end, const char *app, i
 		copy_str(name, sizeof(name), txt ? (const char *)txt : "");
 		if (name[0] == '\0')
 			copy_str(name, sizeof(name), "(untitled)");
-		if (strlen(name) > 48)
-			name[48] = '\0';
+		truncate_utf8(name, 48);
 		format_duration(dur, sizeof(dur), secs);
 		printf("%*s%-50s %s\n", indent, "", name, dur);
 	}
@@ -728,8 +767,7 @@ print_app_filter(sqlite3 *db, const char *start, const char *end, const char *pa
 		copy_str(name, sizeof(name), txt ? (const char *)txt : "");
 		if (name[0] == '\0')
 			copy_str(name, sizeof(name), "(untitled)");
-		if (strlen(name) > 50)
-			name[50] = '\0';
+		truncate_utf8(name, 50);
 		format_duration(dur, sizeof(dur), secs);
 		printf("  %-50s %s\n", name, dur);
 	}
@@ -780,7 +818,7 @@ run_report(const struct report_opts *opts)
 	int64_t total;
 
 	if (open_db(opts->dbpath, &db) < 0)
-		err(1, "%s", opts->dbpath);
+		return -1;
 	if (opts->day) {
 		if (parse_day(opts->day, &end_tm) < 0) {
 			sqlite3_close(db);
@@ -789,6 +827,8 @@ run_report(const struct report_opts *opts)
 	} else {
 		now = time(NULL);
 		localtime_r(&now, &end_tm);
+		end_tm.tm_hour = 12;
+		end_tm.tm_isdst = -1;
 	}
 	strftime(end_day, sizeof(end_day), "%Y-%m-%d", &end_tm);
 	if (opts->week) {
@@ -885,16 +925,22 @@ main(int argc, char **argv)
 
 	memset(&opts, 0, sizeof(opts));
 	opts.limit = DEFAULTLIMIT;
-	if (default_db_path(dbpath, sizeof(dbpath)) < 0)
-		errx(1, "cannot determine database path");
-	opts.dbpath = dbpath;
 	if (argc >= 2 && strcmp(argv[1], "daemon") == 0) {
 		if (argc == 4 && strcmp(argv[2], "-f") == 0)
 			opts.dbpath = argv[3];
 		else if (argc != 2)
 			usage();
+		if (!opts.dbpath && default_db_path(dbpath, sizeof(dbpath)) < 0)
+			errx(1, "cannot determine database path");
+		if (!opts.dbpath)
+			opts.dbpath = dbpath;
 		return run_daemon(opts.dbpath) < 0 ? 1 : 0;
 	}
 	parse_opts(argc, argv, &opts);
+	if (!opts.dbpath) {
+		if (default_db_path(dbpath, sizeof(dbpath)) < 0)
+			errx(1, "cannot determine database path");
+		opts.dbpath = dbpath;
+	}
 	return run_report(&opts) < 0 ? 1 : 0;
 }
